@@ -19,6 +19,10 @@ import random
 import re
 import string
 import json
+import base64
+from email import policy
+from email.parser import BytesParser
+from urllib.parse import urlparse, parse_qs, unquote
 
 from DrissionPage import Chromium, ChromiumOptions
 from DrissionPage.errors import PageDisconnectedError
@@ -33,6 +37,13 @@ DEFAULT_CONFIG = {
     "enable_nsfw": True,
     "register_count": 1,
     "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36",
+    "yyds_api_key": "",
+    "yyds_jwt": "",
+    "email_provider": "duckmail",
+    "ddg_token": "",
+    "mail_inbox_url": "",
+    "mail_inbox_jwt": "",
+    "mail_inbox_address": "",
 }
 
 config = DEFAULT_CONFIG.copy()
@@ -111,6 +122,137 @@ if os.path.exists(EXTENSION_PATH):
 
 
 DUCKMAIL_API_BASE = "https://api.duckmail.sbs"
+YYDS_API_BASE = "https://maliapi.215.im/v1"
+DDG_EMAIL_API_BASE = "https://quack.duckduckgo.com/api/email"
+MAIL_INBOX_API_BASE = "https://temp-email-api.awsl.uk/api"
+
+
+def _urlsafe_b64decode(value):
+    padding = (-len(value)) % 4
+    value += "=" * padding
+    return base64.urlsafe_b64decode(value.encode("utf-8"))
+
+
+def decode_jwt_payload(token):
+    try:
+        parts = token.split(".")
+        if len(parts) != 3:
+            return {}
+        payload = _urlsafe_b64decode(parts[1]).decode("utf-8")
+        return json.loads(payload)
+    except Exception:
+        return {}
+
+
+def extract_bearer_token_from_text(value):
+    if not value:
+        return ""
+    value = value.strip()
+    match = re.search(r"Bearer\s+([^\s]+)", value, re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+    if value.count(".") == 2 and " " not in value:
+        return value
+    decoded = unquote(value)
+    if decoded != value:
+        return extract_bearer_token_from_text(decoded)
+    return ""
+
+
+def get_ddg_token():
+    return config.get("ddg_token", "")
+
+
+def get_mail_inbox_url():
+    return config.get("mail_inbox_url", "")
+
+
+def get_mail_inbox_jwt():
+    token = extract_bearer_token_from_text(config.get("mail_inbox_jwt", ""))
+    if token:
+        return token
+    return extract_bearer_token_from_text(get_mail_inbox_url())
+
+
+def get_mail_inbox_address():
+    address = (config.get("mail_inbox_address", "") or "").strip()
+    if address:
+        return address
+    payload = decode_jwt_payload(get_mail_inbox_jwt())
+    return payload.get("address", "")
+
+
+def parse_mail_inbox_url(url):
+    if not url:
+        return {"jwt": "", "address": ""}
+
+    parsed = urlparse(url)
+    candidates = [url, parsed.query, parsed.fragment, parsed.path]
+    for values in (parse_qs(parsed.query), parse_qs(parsed.fragment)):
+        for items in values.values():
+            candidates.extend(items)
+
+    token = ""
+    for item in candidates:
+        token = extract_bearer_token_from_text(item)
+        if token:
+            break
+
+    payload = decode_jwt_payload(token) if token else {}
+    return {"jwt": token, "address": payload.get("address", "")}
+
+
+def parse_raw_email(raw_message):
+    if not raw_message:
+        return {"subject": "", "text": "", "html": []}
+
+    if isinstance(raw_message, str):
+        raw_bytes = raw_message.encode("utf-8", errors="ignore")
+    else:
+        raw_bytes = raw_message
+
+    message = BytesParser(policy=policy.default).parsebytes(raw_bytes)
+    subject = str(message.get("subject", "") or "")
+    text_parts = []
+    html_parts = []
+
+    if message.is_multipart():
+        parts = message.walk()
+    else:
+        parts = [message]
+
+    for part in parts:
+        if part.is_multipart():
+            continue
+        content_type = part.get_content_type()
+        try:
+            payload = part.get_content()
+        except Exception:
+            payload = part.get_payload(decode=True)
+            if isinstance(payload, bytes):
+                charset = part.get_content_charset() or "utf-8"
+                payload = payload.decode(charset, errors="ignore")
+        if isinstance(payload, bytes):
+            payload = payload.decode("utf-8", errors="ignore")
+        payload = payload or ""
+        if content_type == "text/plain":
+            text_parts.append(payload)
+        elif content_type == "text/html":
+            html_parts.append(payload)
+
+    if not text_parts and not html_parts:
+        body = message.get_body(preferencelist=("plain", "html"))
+        if body is not None:
+            try:
+                payload = body.get_content()
+            except Exception:
+                payload = ""
+            if body.get_content_type() == "text/html":
+                html_parts.append(payload or "")
+            else:
+                text_parts.append(payload or "")
+
+    return {"subject": subject, "text": "\n".join(text_parts), "html": html_parts}
 
 
 def get_proxies():
@@ -208,9 +350,6 @@ def get_message_detail(token, message_id):
 
 
 # ===================== YYDS Mail API =====================
-YYDS_API_BASE = "https://maliapi.215.im/v1"
-
-
 def get_yyds_api_key():
     return config.get("yyds_api_key", "")
 
@@ -405,6 +544,137 @@ def yyds_get_oai_code(
     raise Exception(f"YYDS 在 {timeout}s 内未收到验证码邮件")
 
 
+def ddg_generate_alias(ddg_token=None):
+    token = ddg_token or get_ddg_token()
+    if not token:
+        raise Exception("DDG Token ???")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "User-Agent": get_user_agent(),
+    }
+    resp = http_post(f"{DDG_EMAIL_API_BASE}/addresses", json={}, headers=headers)
+    resp.raise_for_status()
+    data = resp.json()
+    address = data.get("address", "").strip()
+    if not address:
+        raise Exception(f"DDG ????????: {data}")
+    return f"{address}@duck.com"
+
+
+def mail_inbox_get_messages(jwt=None, limit=20, offset=0):
+    token = jwt or get_mail_inbox_jwt()
+    if not token:
+        raise Exception("mailInbox JWT ???")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "Referer": "https://mail.awsl.uk/",
+        "Origin": "https://mail.awsl.uk",
+        "User-Agent": get_user_agent(),
+    }
+    resp = http_get(
+        f"{MAIL_INBOX_API_BASE}/mails",
+        params={"limit": limit, "offset": offset},
+        headers=headers,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    return data.get("results", []) if isinstance(data, dict) else []
+
+
+def ddg_awsl_get_email_and_token(ddg_token=None, mail_jwt=None, mail_address=None):
+    alias = ddg_generate_alias(ddg_token=ddg_token)
+    inbox_jwt = extract_bearer_token_from_text(mail_jwt or get_mail_inbox_jwt())
+    if not inbox_jwt:
+        parsed = parse_mail_inbox_url(get_mail_inbox_url())
+        inbox_jwt = parsed.get("jwt", "")
+    if not inbox_jwt:
+        raise Exception("mailInboxUrl ? mailInbox JWT ???")
+
+    inbox_address = (mail_address or get_mail_inbox_address() or "").strip()
+    if not inbox_address:
+        parsed = parse_mail_inbox_url(get_mail_inbox_url())
+        inbox_address = parsed.get("address", "")
+    if not inbox_address:
+        payload = decode_jwt_payload(inbox_jwt)
+        inbox_address = payload.get("address", "")
+    if not inbox_address:
+        raise Exception("??? mailInboxUrl/JWT ?????????????? mail inbox address")
+
+    return alias, {"jwt": inbox_jwt, "address": inbox_address}
+
+
+def ddg_awsl_get_oai_code(
+    inbox_context,
+    email,
+    timeout=180,
+    poll_interval=3,
+    log_callback=None,
+    cancel_callback=None,
+):
+    if not isinstance(inbox_context, dict):
+        raise Exception("mail inbox ?????")
+
+    inbox_jwt = extract_bearer_token_from_text(inbox_context.get("jwt", ""))
+    inbox_address = (inbox_context.get("address", "") or "").strip().lower()
+    if not inbox_jwt:
+        raise Exception("mailInbox JWT ??")
+    if not inbox_address:
+        raise Exception("mail inbox address ??")
+
+    deadline = time.time() + timeout
+    seen_ids = set()
+    while time.time() < deadline:
+        raise_if_cancelled(cancel_callback)
+        try:
+            messages = mail_inbox_get_messages(jwt=inbox_jwt)
+        except Exception as exc:
+            if log_callback:
+                log_callback(f"[Debug] mailInbox ????????: {exc}")
+            sleep_with_cancel(poll_interval, cancel_callback)
+            continue
+
+        for msg in messages:
+            msg_id = msg.get("id") or msg.get("message_id")
+            if not msg_id or msg_id in seen_ids:
+                continue
+            seen_ids.add(msg_id)
+
+            if (msg.get("address", "") or "").strip().lower() != inbox_address:
+                continue
+
+            parsed = parse_raw_email(msg.get("raw", ""))
+            subject = parsed.get("subject", "")
+            text_body = parsed.get("text", "")
+            html_list = parsed.get("html") or []
+            parts = []
+            if text_body:
+                parts.append(text_body)
+            for html in html_list:
+                parts.append(re.sub(r"<[^>]+>", " ", html))
+            combined = "\n".join(parts)
+
+            sender = (msg.get("source", "") or "").lower()
+            if log_callback:
+                log_callback(f"[Debug] mailInbox ????: {subject or sender or msg_id}")
+
+            if "noreply@tm.ddg.gg" not in sender and "duckduckgo" not in sender and email:
+                # DDG ????????????? DDG ???????? DDG ?????
+                # ????????????????????????????
+                pass
+
+            code = extract_verification_code(combined, subject)
+            if code:
+                if log_callback:
+                    log_callback(f"[*] mailInbox ??????????: {code}")
+                return code
+
+        sleep_with_cancel(poll_interval, cancel_callback)
+
+    raise Exception(f"? {timeout}s ??? mailInbox ???????")
+
+
 def generate_username(length=10):
     import string
 
@@ -434,6 +704,12 @@ def get_email_and_token(api_key=None):
     provider = get_email_provider()
     if provider == "yyds":
         return yyds_get_email_and_token(api_key=api_key, jwt=get_yyds_jwt())
+    if provider == "ddg_awsl":
+        return ddg_awsl_get_email_and_token(
+            ddg_token=get_ddg_token(),
+            mail_jwt=get_mail_inbox_jwt(),
+            mail_address=get_mail_inbox_address(),
+        )
     key = api_key or get_duckmail_api_key()
     domain = pick_domain(api_key=key)
     username = generate_username(10)
@@ -442,7 +718,7 @@ def get_email_and_token(api_key=None):
     create_account(address, password, api_key=key, expires_in=0)
     token = get_token(address, password)
     if not token:
-        raise Exception("获取 DuckMail token 失败")
+        raise Exception("?? DuckMail token ??")
     return address, token
 
 
@@ -463,6 +739,15 @@ def get_oai_code(
             poll_interval=poll_interval,
             log_callback=log_callback,
             jwt=get_yyds_jwt(),
+            cancel_callback=cancel_callback,
+        )
+    if provider == "ddg_awsl":
+        return ddg_awsl_get_oai_code(
+            dev_token,
+            email,
+            timeout=timeout,
+            poll_interval=poll_interval,
+            log_callback=log_callback,
             cancel_callback=cancel_callback,
         )
     return duckmail_get_oai_code(
@@ -1546,7 +1831,7 @@ class GrokRegisterGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("Grok 注册机")
-        self.root.geometry("600x500")
+        self.root.geometry("760x620")
         self.root.title("grok-register")
 
         self.is_running = False
@@ -1575,7 +1860,7 @@ class GrokRegisterGUI:
         self.email_provider_combo = ttk.Combobox(
             config_frame,
             textvariable=self.email_provider_var,
-            values=["duckmail", "yyds"],
+            values=["duckmail", "yyds", "ddg_awsl"],
             width=12,
             state="readonly",
         )
@@ -1632,6 +1917,45 @@ class GrokRegisterGUI:
             font=("Arial", 8),
             foreground="red",
         ).grid(row=6, column=1, columnspan=3, sticky=tk.W, padx=5)
+
+        ttk.Label(config_frame, text="DDG Token:").grid(row=7, column=0, sticky=tk.W)
+        self.ddg_token_var = tk.StringVar(value=config.get("ddg_token", ""))
+        self.ddg_token_entry = ttk.Entry(
+            config_frame, textvariable=self.ddg_token_var, width=50
+        )
+        self.ddg_token_entry.grid(row=7, column=1, columnspan=3, sticky=tk.W, padx=5)
+
+        ttk.Label(config_frame, text="mailInboxUrl:").grid(row=8, column=0, sticky=tk.W)
+        self.mail_inbox_url_var = tk.StringVar(value=config.get("mail_inbox_url", ""))
+        self.mail_inbox_url_entry = ttk.Entry(
+            config_frame, textvariable=self.mail_inbox_url_var, width=50
+        )
+        self.mail_inbox_url_entry.grid(row=8, column=1, columnspan=3, sticky=tk.W, padx=5)
+
+        ttk.Label(config_frame, text="mailInbox JWT:").grid(row=9, column=0, sticky=tk.W)
+        self.mail_inbox_jwt_var = tk.StringVar(value=config.get("mail_inbox_jwt", ""))
+        self.mail_inbox_jwt_entry = ttk.Entry(
+            config_frame, textvariable=self.mail_inbox_jwt_var, width=50
+        )
+        self.mail_inbox_jwt_entry.grid(row=9, column=1, columnspan=3, sticky=tk.W, padx=5)
+
+        ttk.Label(config_frame, text="mailInbox ??:").grid(row=10, column=0, sticky=tk.W)
+        self.mail_inbox_address_var = tk.StringVar(
+            value=config.get("mail_inbox_address", "")
+        )
+        self.mail_inbox_address_entry = ttk.Entry(
+            config_frame, textvariable=self.mail_inbox_address_var, width=30
+        )
+        self.mail_inbox_address_entry.grid(
+            row=10, column=1, columnspan=3, sticky=tk.W, padx=5
+        )
+
+        ttk.Label(
+            config_frame,
+            text="DDG+mailInbox ??? URL?? URL ? JWT ???????????? JWT/???",
+            font=("Arial", 8),
+            foreground="#666666",
+        ).grid(row=11, column=1, columnspan=3, sticky=tk.W, padx=5)
 
         btn_frame = ttk.Frame(main_frame)
         btn_frame.pack(fill=tk.X, pady=10)
@@ -1762,14 +2086,41 @@ class GrokRegisterGUI:
         config["duckmail_api_key"] = self.api_key_var.get().strip()
         config["yyds_api_key"] = self.yyds_api_key_var.get().strip()
         config["yyds_jwt"] = self.yyds_jwt_var.get().strip()
+        config["ddg_token"] = self.ddg_token_var.get().strip()
+        config["mail_inbox_url"] = self.mail_inbox_url_var.get().strip()
+        config["mail_inbox_jwt"] = self.mail_inbox_jwt_var.get().strip()
+        config["mail_inbox_address"] = self.mail_inbox_address_var.get().strip()
         config["enable_nsfw"] = self.nsfw_var.get()
         config["email_provider"] = self.email_provider_var.get()
+
+        parsed_mail_inbox = parse_mail_inbox_url(config["mail_inbox_url"])
+        if not config["mail_inbox_jwt"] and parsed_mail_inbox.get("jwt"):
+            config["mail_inbox_jwt"] = parsed_mail_inbox["jwt"]
+        if not config["mail_inbox_address"] and parsed_mail_inbox.get("address"):
+            config["mail_inbox_address"] = parsed_mail_inbox["address"]
 
         if config["email_provider"] == "yyds" and not (
             config["yyds_api_key"] or config["yyds_jwt"]
         ):
-            messagebox.showerror("错误", "使用 YYDS 时，请至少填写 API Key 或 JWT")
+            messagebox.showerror("??", "?? YYDS ??????? API Key ? JWT")
             return
+
+        if config["email_provider"] == "ddg_awsl":
+            if not config["ddg_token"]:
+                messagebox.showerror("??", "?? DDG+mailInbox ????? DDG Token")
+                return
+            if not (config["mail_inbox_url"] or config["mail_inbox_jwt"]):
+                messagebox.showerror("??", "?? DDG+mailInbox ????? mailInboxUrl ? mailInbox JWT")
+                return
+            if not (
+                config["mail_inbox_address"]
+                or decode_jwt_payload(config["mail_inbox_jwt"]).get("address")
+            ):
+                messagebox.showerror(
+                    "??",
+                    "DDG+mailInbox ??????????? mailInbox ???????????? JWT/URL",
+                )
+                return
 
         save_config()
 

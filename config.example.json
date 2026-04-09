@@ -6,5 +6,9 @@
     "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36",
     "yyds_api_key": "",
     "yyds_jwt": "",
-    "email_provider": "duckmail"
+    "email_provider": "duckmail",
+    "ddg_token": "",
+    "mail_inbox_url": "",
+    "mail_inbox_jwt": "",
+    "mail_inbox_address": ""
 }
