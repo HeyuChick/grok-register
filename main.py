@@ -30,6 +30,7 @@ from curl_cffi import requests
 
 
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grok-register.log")
 
 DEFAULT_CONFIG = {
     "duckmail_api_key": "",
@@ -63,6 +64,23 @@ def load_config():
         except Exception:
             config = DEFAULT_CONFIG.copy()
     return config
+
+
+def append_log_file(message, logfile=LOG_FILE):
+    timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with open(logfile, "a", encoding="utf-8") as f:
+            f.write(f"[{timestamp}] {message}\n")
+    except Exception:
+        pass
+
+
+def reset_log_file(logfile=LOG_FILE):
+    try:
+        with open(logfile, "w", encoding="utf-8") as f:
+            f.write("")
+    except Exception:
+        pass
 
 
 def save_config():
@@ -112,6 +130,7 @@ load_config()
 
 co = ChromiumOptions()
 co.auto_port()
+co.incognito()
 co.set_timeouts(base=1)
 
 EXTENSION_PATH = os.path.abspath(
@@ -1785,44 +1804,120 @@ return challengeInput ? String(challengeInput.value || '').trim() : 'not-found';
     raise Exception("未找到最终注册表单或完成注册按钮")
 
 
+def _normalize_cookie_entry(item):
+    if isinstance(item, dict):
+        return {
+            "name": str(item.get("name", "") or "").strip(),
+            "value": str(item.get("value", "") or "").strip(),
+            "domain": str(item.get("domain", "") or "").strip(),
+        }
+    return {
+        "name": str(getattr(item, "name", "") or "").strip(),
+        "value": str(getattr(item, "value", "") or "").strip(),
+        "domain": str(getattr(item, "domain", "") or "").strip(),
+    }
+
+
+def _extract_sso_cookie(cookie_items):
+    names = set()
+    for item in cookie_items or []:
+        cookie = _normalize_cookie_entry(item)
+        name = cookie["name"]
+        value = cookie["value"]
+        domain = cookie["domain"]
+        if name:
+            names.add(f"{name}@{domain}" if domain else name)
+        if name == "sso" and value:
+            return value, names
+    return None, names
+
+
 def wait_for_sso_cookie(timeout=120, log_callback=None, cancel_callback=None):
+    global browser, page
     deadline = time.time() + timeout
     last_seen_names = set()
+    last_status_log = 0.0
+    probe_opened = False
 
     while time.time() < deadline:
         raise_if_cancelled(cancel_callback)
         try:
             refresh_active_page()
-            if page is None:
+            if browser is None:
                 sleep_with_cancel(1, cancel_callback)
                 continue
 
-            cookies = page.cookies(all_domains=True, all_info=True) or []
-            for item in cookies:
-                if isinstance(item, dict):
-                    name = str(item.get("name", "")).strip()
-                    value = str(item.get("value", "")).strip()
-                else:
-                    name = str(getattr(item, "name", "")).strip()
-                    value = str(getattr(item, "value", "")).strip()
+            tabs = []
+            try:
+                tabs = browser.get_tabs() or []
+            except Exception:
+                tabs = []
 
-                if name:
-                    last_seen_names.add(name)
+            current_urls = []
+            for tab in tabs:
+                try:
+                    current_urls.append(tab.url)
+                except Exception:
+                    current_urls.append("unknown")
 
-                if name == "sso" and value:
+                try:
+                    tab_cookies = tab.cookies(all_domains=True, all_info=True) or []
+                except Exception:
+                    tab_cookies = []
+
+                sso_value, names = _extract_sso_cookie(tab_cookies)
+                last_seen_names.update(names)
+                if sso_value:
                     if log_callback:
-                        log_callback("[*] 注册完成后已获取到 sso cookie。")
-                    return value
+                        log_callback("[*] ????????? sso cookie?")
+                    return sso_value
+
+            try:
+                browser_cookies = browser.cookies(all_info=True) or []
+            except Exception:
+                browser_cookies = []
+
+            sso_value, names = _extract_sso_cookie(browser_cookies)
+            last_seen_names.update(names)
+            if sso_value:
+                if log_callback:
+                    log_callback("[*] ??????? cookie ???? sso?")
+                return sso_value
+
+            now = time.time()
+            if log_callback and now - last_status_log >= 5:
+                urls_preview = " | ".join(current_urls[:3]) if current_urls else "no-tabs"
+                cookie_preview = ", ".join(sorted(last_seen_names)[:12]) or "no-cookies"
+                log_callback(
+                    f"[Debug] ?? sso ???????: {urls_preview}??? cookie: {cookie_preview}"
+                )
+                last_status_log = now
+
+            if (
+                browser is not None
+                and not probe_opened
+                and not any("grok.com" in (url or "") for url in current_urls)
+            ):
+                try:
+                    probe_page = browser.new_tab("https://grok.com/")
+                    probe_page.wait.doc_loaded()
+                    probe_opened = True
+                    if log_callback:
+                        log_callback("[Debug] ??? grok.com ???????????????")
+                except Exception as exc:
+                    if log_callback:
+                        log_callback(f"[Debug] ?? grok.com ?????: {exc}")
 
         except PageDisconnectedError:
             refresh_active_page()
-        except Exception:
-            pass
+        except Exception as exc:
+            if log_callback:
+                log_callback(f"[Debug] ?? sso cookie ???: {exc}")
 
         sleep_with_cancel(1, cancel_callback)
 
     raise Exception(
-        f"注册完成后未获取到 sso cookie，当前已见 cookie: {sorted(last_seen_names)}"
+        f"????????? sso cookie????? cookie: {sorted(last_seen_names)}"
     )
 
 
@@ -1833,6 +1928,10 @@ class GrokRegisterGUI:
         self.root.title("Grok 注册机")
         self.root.geometry("760x620")
         self.root.title("grok-register")
+
+        self.log_file = LOG_FILE
+        reset_log_file(self.log_file)
+        append_log_file("????", self.log_file)
 
         self.is_running = False
         self.batch_count = 0
@@ -2051,12 +2150,14 @@ class GrokRegisterGUI:
 
     def log(self, message):
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")
+        append_log_file(message, self.log_file)
 
         def append():
             self.log_text.insert(tk.END, f"[{timestamp}] {message}\n")
             self.log_text.see(tk.END)
 
         self._call_in_ui(append)
+
 
     def clear_log(self):
         self._call_in_ui(lambda: self.log_text.delete(1.0, tk.END))
